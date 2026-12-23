@@ -16,44 +16,53 @@
 //! There is no plot, genre or rating in it: for those enable OMDb (an
 //! IMDb-backed API with a free key) or TMDB.
 //!
-//! The endpoint is unofficial and can change without notice; every
+//! **Experimental.** The endpoint is unofficial, IMDb's conditions of use
+//! forbid automated reading of the site without consent, and it can change
+//! or stop answering without notice. It is off by default and is not going
+//! to be extended: enable OMDb or TMDB for real metadata. Every
 //! response is parsed leniently and a shape it does not understand is
 //! reported as [`ProviderError::UnexpectedResponse`], never a panic.
 
-use std::time::Duration;
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use async_trait::async_trait;
 use lisek_plugin_api::{
     DirectId, MediaKind, MetadataProvider, MovieQuery, ProviderCandidate, ProviderError,
-    ProviderMatch, SeriesQuery, normalize_query_title,
+    ProviderMatch, SeriesQuery, lenient, net, normalize_query_title,
 };
 use serde::Deserialize;
 
 const DEFAULT_BASE_URL: &str = "https://v3.sg.media-imdb.com";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 10;
 
 #[derive(Debug, Deserialize)]
 struct SuggestionResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     d: Vec<RawSuggestion>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawImage {
-    #[serde(rename = "imageUrl")]
+    #[serde(rename = "imageUrl", default, deserialize_with = "lenient::text")]
     image_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawSuggestion {
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     l: String,
+    #[serde(default, deserialize_with = "lenient::int")]
     y: Option<i32>,
+    #[serde(default, deserialize_with = "lenient::text")]
     qid: Option<String>,
+    #[serde(default, deserialize_with = "lenient::object")]
     i: Option<RawImage>,
     /// Main cast, comma separated.
+    #[serde(default, deserialize_with = "lenient::text")]
     s: Option<String>,
 }
 
@@ -117,11 +126,7 @@ impl ImdbClient {
 
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .user_agent("LisekMovie (+https://github.com/LisekMovieApp/LisekMovie-app)")
-                .build()
-                .unwrap_or_default(),
+            http: net::client(),
             base_url: base_url.into(),
         }
     }
@@ -133,7 +138,7 @@ impl ImdbClient {
             return Ok(Vec::new());
         }
         let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|err| ProviderError::Request(err.to_string()))?;
+            .map_err(|_| ProviderError::Request("the address of the service is wrong".into()))?;
         url.path_segments_mut()
             .map_err(|_| ProviderError::Request("base URL cannot have a path".into()))?
             .pop_if_empty()
@@ -145,16 +150,11 @@ impl ImdbClient {
             .get(url)
             .send()
             .await
-            .map_err(|err| ProviderError::Request(err.to_string()))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            .map_err(net::request_error)?;
+        let Some(response) = net::check(response)? else {
             return Ok(Vec::new());
-        }
-        let body: SuggestionResponse = response
-            .error_for_status()
-            .map_err(|err| ProviderError::Request(err.to_string()))?
-            .json()
-            .await
-            .map_err(|err| ProviderError::UnexpectedResponse(err.to_string()))?;
+        };
+        let body: SuggestionResponse = net::json(response).await?;
         Ok(body
             .d
             .into_iter()
@@ -167,7 +167,7 @@ impl ImdbClient {
                 image_url: raw
                     .i
                     .and_then(|i| i.image_url)
-                    .filter(|u| u.starts_with("http")),
+                    .filter(|u| u.starts_with("https://")),
                 cast: raw.s.filter(|s| !s.trim().is_empty()),
             })
             .collect())
@@ -195,7 +195,7 @@ fn match_from(title: &ImdbTitle, with_title: bool) -> ProviderMatch {
 
 /// The [`MetadataProvider`] for `"imdb"`. Needs no API key.
 pub struct ImdbProvider {
-    base_url: String,
+    client: ImdbClient,
 }
 
 impl ImdbProvider {
@@ -205,12 +205,8 @@ impl ImdbProvider {
 
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
-            base_url: base_url.into(),
+            client: ImdbClient::with_base_url(base_url),
         }
-    }
-
-    fn client(&self) -> ImdbClient {
-        ImdbClient::with_base_url(self.base_url.clone())
     }
 
     /// The first title of `kind` the suggestions have for `title`; a year,
@@ -222,7 +218,7 @@ impl ImdbProvider {
         year: Option<i32>,
     ) -> Result<Option<ImdbTitle>, ProviderError> {
         let query = normalize_query_title(title);
-        let found = self.client().suggest(&query).await?;
+        let found = self.client.suggest(&query).await?;
         Ok(found.into_iter().find(|t| {
             t.is(kind)
                 && year.is_none_or(|wanted| t.year.is_some_and(|y| (y - wanted).abs() <= 1))
@@ -273,7 +269,7 @@ impl MetadataProvider for ImdbProvider {
         _lang: &str,
     ) -> Result<Vec<ProviderCandidate>, ProviderError> {
         Ok(self
-            .client()
+            .client
             .suggest(title)
             .await?
             .into_iter()
@@ -300,12 +296,16 @@ impl MetadataProvider for ImdbProvider {
             return Ok(None);
         }
         Ok(self
-            .client()
+            .client
             .suggest(&id)
             .await?
             .into_iter()
             .find(|t| t.imdb_id == id)
             .map(|t| match_from(&t, true)))
+    }
+
+    async fn check(&self) -> Result<(), ProviderError> {
+        self.client.suggest("tt0133093").await.map(|_| ())
     }
 
     /// IMDb ids only; a plain number is not an IMDb id.
