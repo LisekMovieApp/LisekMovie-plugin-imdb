@@ -167,7 +167,7 @@ impl ImdbClient {
                 image_url: raw
                     .i
                     .and_then(|i| i.image_url)
-                    .filter(|u| u.starts_with("https://")),
+                    .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
                 cast: raw.s.filter(|s| !s.trim().is_empty()),
             })
             .collect())
